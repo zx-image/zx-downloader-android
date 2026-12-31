@@ -134,7 +134,7 @@ private const val KEY_EMBED_THUMB = "embed_thumb"
 private const val KEY_HISTORY = "download_history"
 private const val COOKIES_FILENAME = "cookies.txt"
 
-private const val VERSION_LABEL = "v0.4.0-alpha"
+private const val VERSION_LABEL = "v0.4.1-alpha"
 private const val DEVELOPER_LABEL = "Developer by zx-image"
 
 // Preview caps to protect data quota
@@ -304,6 +304,8 @@ private fun ZxDownloaderScreen(
     var isMuted by remember { mutableStateOf(true) }
     var previewError by remember { mutableStateOf<String?>(null) }
     var showIgFallbackButton by remember { mutableStateOf(false) }
+    var isCachingPreview by remember { mutableStateOf(false) }
+    var cachedPreviewPath by remember { mutableStateOf<String?>(null) }
 
     var isDownloading by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
@@ -423,6 +425,9 @@ private fun ZxDownloaderScreen(
         previewError = null
         showIgFallbackButton = false
         preview = null
+        cachedPreviewPath = null
+        isCachingPreview = false
+        runCatching { File(context.cacheDir, "zx_preview_cache.mp4").delete() }
         statusText = "Mengambil info & preview..."
 
         scope.launch {
@@ -809,6 +814,9 @@ private fun ZxDownloaderScreen(
                     isClipPlaying = false
                     previewError = null
                     showIgFallbackButton = false
+                    cachedPreviewPath = null
+                    isCachingPreview = false
+                    runCatching { File(context.cacheDir, "zx_preview_cache.mp4").delete() }
                     qualityOptions = DEFAULT_VIDEO_QUALITIES
                     selectedQuality = DEFAULT_VIDEO_QUALITIES.first()
                     progress = 0f
@@ -895,15 +903,54 @@ private fun ZxDownloaderScreen(
                             )
                             .background(Color.Black)
                     ) {
-                        if (isClipPlaying && info.previewStreamUrl != null) {
+                        val activePreviewUri = cachedPreviewPath?.let { Uri.fromFile(File(it)).toString() } ?: info.previewStreamUrl
+                        val usingLocalCache = cachedPreviewPath != null
+                        if (isClipPlaying && activePreviewUri != null) {
                             LoopingVideoPreview(
-                                streamUrl = info.previewStreamUrl,
-                                headers = info.httpHeaders,
-                                clipTo30s = isLongVideo,
+                                streamUrl = activePreviewUri,
+                                headers = if (usingLocalCache) emptyMap() else info.httpHeaders,
+                                clipTo30s = isLongVideo && !usingLocalCache,
                                 muted = isMuted,
-                                onPlaybackError = {
-                                    isClipPlaying = false
-                                    previewError = "Stream preview tidak didukung CDN ini, menampilkan thumbnail"
+                                onPlaybackError = { errDetail ->
+                                    val canCacheFallback = !usingLocalCache &&
+                                        !info.directSniffed &&
+                                        info.durationSec in 1L..60L &&
+                                        !isCachingPreview
+                                    if (canCacheFallback) {
+                                        isCachingPreview = true
+                                        previewError = "Streaming ditolak ($errDetail) · memuat preview lokal sementara..."
+                                        scope.launch {
+                                            val cacheFile = File(context.cacheDir, "zx_preview_cache.mp4")
+                                            val ok = withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    if (cacheFile.exists()) cacheFile.delete()
+                                                    val req = YoutubeDLRequest(info.sourceUrl).apply {
+                                                        addOption("--no-playlist")
+                                                        addOption("--no-mtime")
+                                                        addOption("-f", "best[height<=720][ext=mp4]/best[ext=mp4]/best")
+                                                        addOption("-o", cacheFile.absolutePath)
+                                                        if (cookiesFile.exists() && cookiesFile.length() > 0L) {
+                                                            addOption("--cookies", cookiesFile.absolutePath)
+                                                        }
+                                                    }
+                                                    YoutubeDL.getInstance().execute(req)
+                                                    cacheFile.exists() && cacheFile.length() > 1024L
+                                                }.getOrDefault(false)
+                                            }
+                                            isCachingPreview = false
+                                            if (ok && preview?.sourceUrl == info.sourceUrl) {
+                                                cachedPreviewPath = cacheFile.absolutePath
+                                                isClipPlaying = true
+                                                previewError = "Preview lokal sementara aktif (otomatis terhapus)"
+                                            } else {
+                                                isClipPlaying = false
+                                                previewError = "Preview gagal: $errDetail"
+                                            }
+                                        }
+                                    } else {
+                                        isClipPlaying = false
+                                        previewError = "Preview gagal: $errDetail"
+                                    }
                                 }
                             )
                         } else if (!info.thumbnailUrl.isNullOrBlank()) {
@@ -1619,24 +1666,13 @@ private fun LoopingVideoPreview(
     headers: Map<String, String>,
     clipTo30s: Boolean,
     muted: Boolean,
-    onPlaybackError: () -> Unit
+    onPlaybackError: (String) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val player = remember(streamUrl, clipTo30s) {
-        val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .apply {
-                if (headers.isNotEmpty()) {
-                    setDefaultRequestProperties(headers)
-                }
-                val ua = headers.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value
-                if (!ua.isNullOrBlank()) {
-                    setUserAgent(ua)
-                }
-            }
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+        val isLocalFile = streamUrl.startsWith("file://")
         val itemBuilder = MediaItem.Builder().setUri(streamUrl)
         if (clipTo30s) {
             itemBuilder.setClippingConfiguration(
@@ -1646,9 +1682,22 @@ private fun LoopingVideoPreview(
                     .build()
             )
         }
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .build()
+        val exoBuilder = ExoPlayer.Builder(context)
+        if (!isLocalFile) {
+            val dataSourceFactory = DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .apply {
+                    if (headers.isNotEmpty()) {
+                        setDefaultRequestProperties(headers)
+                    }
+                    val ua = headers.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value
+                    if (!ua.isNullOrBlank()) {
+                        setUserAgent(ua)
+                    }
+                }
+            exoBuilder.setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+        }
+        exoBuilder.build()
             .apply {
                 setMediaItem(itemBuilder.build())
                 repeatMode = Player.REPEAT_MODE_ONE
@@ -1656,7 +1705,8 @@ private fun LoopingVideoPreview(
                 playWhenReady = true
                 addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
-                        onPlaybackError()
+                        val detail = error.errorCodeName + (error.cause?.message?.let { ": ${it.take(40)}" } ?: "")
+                        onPlaybackError(detail)
                     }
                 })
                 prepare()
