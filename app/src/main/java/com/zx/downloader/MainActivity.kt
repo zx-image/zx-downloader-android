@@ -23,6 +23,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.scale
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -134,7 +142,7 @@ private const val KEY_EMBED_THUMB = "embed_thumb"
 private const val KEY_HISTORY = "download_history"
 private const val COOKIES_FILENAME = "cookies.txt"
 
-private const val VERSION_LABEL = "v0.4.1-alpha"
+private const val VERSION_LABEL = "v0.5.0-alpha"
 private const val DEVELOPER_LABEL = "Developer by zx-image"
 
 // Preview caps to protect data quota
@@ -233,11 +241,20 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 Surface(modifier = Modifier.fillMaxSize(), color = BgRoot) {
-                    ZxDownloaderScreen(
-                        app = app,
-                        incomingUrl = sharedUrlState.value,
-                        onIncomingConsumed = { sharedUrlState.value = "" }
-                    )
+                    var showSplash by remember { mutableStateOf(true) }
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        ZxDownloaderScreen(
+                            app = app,
+                            incomingUrl = sharedUrlState.value,
+                            onIncomingConsumed = { sharedUrlState.value = "" }
+                        )
+                        AnimatedVisibility(
+                            visible = showSplash,
+                            exit = fadeOut(animationSpec = tween(durationMillis = 360))
+                        ) {
+                            AnimatedSplashOverlay(onFinished = { showSplash = false })
+                        }
+                    }
                 }
             }
         }
@@ -682,22 +699,25 @@ private fun ZxDownloaderScreen(
                 Image(
                     painter = painterResource(id = R.drawable.zx_logo),
                     contentDescription = "ZX Logo",
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
                 )
-                Spacer(modifier = Modifier.width(12.dp))
-                Column {
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text(
                         text = "ZX Downloader",
-                        fontSize = 18.sp,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.2.sp,
                         color = TextInk
                     )
                     Text(
                         text = "$VERSION_LABEL · $DEVELOPER_LABEL",
-                        fontSize = 11.sp,
-                        color = TextMuted
+                        fontSize = 10.sp,
+                        color = TextMuted,
+                        letterSpacing = 0.1.sp
                     )
                 }
             }
@@ -838,10 +858,10 @@ private fun ZxDownloaderScreen(
                 shape = RoundedCornerShape(10.dp)
             ) {
                 Text(
-                    "Instagram minta login — Hubungkan Akun IG",
+                    "Tetap Download (Login Instagram)",
                     fontSize = 12.sp,
                     color = AccentWarn,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.SemiBold
                 )
             }
         }
@@ -912,22 +932,35 @@ private fun ZxDownloaderScreen(
                                 clipTo30s = isLongVideo && !usingLocalCache,
                                 muted = isMuted,
                                 onPlaybackError = { errDetail ->
+                                    val isYt = info.sourceUrl.contains("youtube.com", ignoreCase = true) ||
+                                        info.sourceUrl.contains("youtu.be", ignoreCase = true)
+                                    val maxCacheDur = if (isYt) 180L else 90L
                                     val canCacheFallback = !usingLocalCache &&
                                         !info.directSniffed &&
-                                        info.durationSec in 1L..60L &&
+                                        info.durationSec in 1L..maxCacheDur &&
                                         !isCachingPreview
                                     if (canCacheFallback) {
                                         isCachingPreview = true
-                                        previewError = "Streaming ditolak ($errDetail) · memuat preview lokal sementara..."
+                                        previewError = if (isYt) {
+                                            "Memuat preview lokal YouTube 1080p sementara..."
+                                        } else {
+                                            "Streaming ditolak ($errDetail) · memuat preview lokal sementara..."
+                                        }
                                         scope.launch {
                                             val cacheFile = File(context.cacheDir, "zx_preview_cache.mp4")
                                             val ok = withContext(Dispatchers.IO) {
                                                 runCatching {
                                                     if (cacheFile.exists()) cacheFile.delete()
+                                                    val fmtSelector = if (isYt) {
+                                                        "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+                                                    } else {
+                                                        "best[height<=1080][ext=mp4]/best[ext=mp4]/best"
+                                                    }
                                                     val req = YoutubeDLRequest(info.sourceUrl).apply {
                                                         addOption("--no-playlist")
                                                         addOption("--no-mtime")
-                                                        addOption("-f", "best[height<=720][ext=mp4]/best[ext=mp4]/best")
+                                                        addOption("-f", fmtSelector)
+                                                        addOption("--merge-output-format", "mp4")
                                                         addOption("-o", cacheFile.absolutePath)
                                                         if (cookiesFile.exists() && cookiesFile.length() > 0L) {
                                                             addOption("--cookies", cookiesFile.absolutePath)
@@ -1554,6 +1587,7 @@ private fun InstagramLoginDialog(
 ) {
     val context = LocalContext.current
     var currentUrl by remember { mutableStateOf("https://www.instagram.com/accounts/login/") }
+    var isLoginDetected by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1602,10 +1636,39 @@ private fun InstagramLoginDialog(
                             }
                         },
                         shape = RoundedCornerShape(8.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentWhite, contentColor = BgRoot)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isLoginDetected) AccentOk else AccentWhite,
+                            contentColor = BgRoot
+                        )
                     ) {
                         Text("Simpan Sesi", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
+                }
+            }
+
+            if (isLoginDetected) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF19281D))
+                        .border(1.dp, AccentOk)
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        "Login terdeteksi! Sesi beranda IG sudah aktif.",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AccentOk
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        "1. Tekan tombol "Simpan Sesi" di kanan atas untuk otomatis menyimpan cookies ke lokal HP.
+" +
+                            "2. Jika ingin cara manual: ekspor cookies.txt (format Netscape) dari browser lalu buka Pengaturan → Impor cookies.txt.",
+                        fontSize = 11.sp,
+                        color = TextInk,
+                        lineHeight = 15.sp
+                    )
                 }
             }
 
@@ -1623,7 +1686,16 @@ private fun InstagramLoginDialog(
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         webViewClient = object : WebViewClient() {
                             override fun onPageFinished(view: WebView?, url: String?) {
-                                if (!url.isNullOrBlank()) currentUrl = url
+                                if (!url.isNullOrBlank()) {
+                                    currentUrl = url
+                                    val cm = CookieManager.getInstance()
+                                    val raw = cm.getCookie("https://www.instagram.com").orEmpty()
+                                    val onLoginPage = url.contains("/accounts/login", ignoreCase = true) ||
+                                        url.contains("/challenge", ignoreCase = true)
+                                    if (raw.contains("sessionid=") && !onLoginPage) {
+                                        isLoginDetected = true
+                                    }
+                                }
                             }
                         }
                         loadUrl("https://www.instagram.com/accounts/login/")
@@ -1903,7 +1975,7 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
     var maxFps = root.optDouble("fps", 0.0).toInt()
     var hasHdr = isHdrRange(root.optString("dynamic_range", ""))
 
-    val heights = sortedSetOf<Int>(reverseOrder())
+    val effectiveSizes = sortedSetOf<Int>(reverseOrder())
     val videoExtsSet = linkedSetOf<String>()
     val audioExtsSet = linkedSetOf<String>()
 
@@ -1931,7 +2003,8 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
             if (fps > maxFps) maxFps = fps
 
             if (vcodec != "none" && height > 0) {
-                heights.add(height)
+                val eff = if (width > 0 && height > 0) minOf(width, height) else height
+                effectiveSizes.add(eff)
                 if (height > bestHeight || (height == bestHeight && width > bestWidth)) {
                     bestHeight = height
                     bestWidth = width
@@ -2001,21 +2074,26 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
     val available = mutableListOf(
         VideoQualityOption("best", "Terbaik", "bestvideo+bestaudio/best")
     )
-    if (heights.isNotEmpty()) {
-        for ((h, label) in tiers) {
-            if (heights.any { it in (h - 60)..(h + 60) }) {
+    val maxEffective = effectiveSizes.firstOrNull()
+        ?: if (bestWidth > 0 && bestHeight > 0) minOf(bestWidth, bestHeight) else bestHeight
+    if (maxEffective > 0) {
+        for ((tier, label) in tiers) {
+            if (tier <= maxEffective + 80 && effectiveSizes.any { it in (tier - 80)..(tier + 80) }) {
+                val selectorCap = if (bestHeight > bestWidth && bestWidth > 0) {
+                    // For vertical video, let yt-dlp match shortest side or full height
+                    "bestvideo[width<=${tier + 40}]+bestaudio/best[width<=${tier + 40}]/best"
+                } else {
+                    "bestvideo[height<=$tier]+bestaudio/best[height<=$tier]/best"
+                }
                 available.add(
                     VideoQualityOption(
-                        id = h.toString(),
+                        id = tier.toString(),
                         label = label,
-                        selector = "bestvideo[height<=$h]+bestaudio/best[height<=$h]/best"
+                        selector = selectorCap
                     )
                 )
             }
         }
-    }
-    if (available.size == 1) {
-        available.addAll(DEFAULT_VIDEO_QUALITIES.drop(1))
     }
 
     return MediaPreview(
@@ -2095,4 +2173,55 @@ private fun saveHistory(prefs: android.content.SharedPreferences, items: List<Hi
         )
     }
     prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
+}
+
+
+@Composable
+private fun AnimatedSplashOverlay(onFinished: () -> Unit) {
+    val scale = remember { Animatable(0.78f) }
+    val alpha = remember { Animatable(0f) }
+
+    LaunchedEffect(Unit) {
+        alpha.animateTo(1f, animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing))
+        scale.animateTo(1f, animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing))
+        delay(550L)
+        onFinished()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BgRoot),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .scale(scale.value)
+                .alpha(alpha.value)
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.zx_logo),
+                contentDescription = "ZX Downloader",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(RoundedCornerShape(18.dp))
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = "ZX Downloader",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.4.sp,
+                color = TextInk
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = VERSION_LABEL,
+                fontSize = 11.sp,
+                color = TextMuted
+            )
+        }
+    }
 }
