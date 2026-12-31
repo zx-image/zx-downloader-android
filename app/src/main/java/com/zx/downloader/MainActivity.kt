@@ -28,9 +28,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -109,6 +111,7 @@ private val TextInk = Color(0xFFF3F3F5)
 private val TextMuted = Color(0xFF9A9AA6)
 private val AccentWhite = Color(0xFFFFFFFF)
 private val AccentOk = Color(0xFF6BCB77)
+private val AccentWarn = Color(0xFFE0B45D)
 private val AccentErr = Color(0xFFE05D5D)
 
 private const val PREFS_NAME = "zx_downloader_prefs"
@@ -119,10 +122,10 @@ private const val KEY_EMBED_THUMB = "embed_thumb"
 private const val KEY_HISTORY = "download_history"
 private const val COOKIES_FILENAME = "cookies.txt"
 
-private const val VERSION_LABEL = "v0.2.0-alpha"
+private const val VERSION_LABEL = "v0.3.0-alpha"
 private const val DEVELOPER_LABEL = "Developer by zx-image"
 
-// Preview caps
+// Preview caps to protect data quota
 private const val AUTO_PLAY_MAX_SECONDS = 300L // 5 minutes
 private const val LONG_CLIP_PREVIEW_MS = 30_000L // 30 seconds clip for videos > 5 min
 
@@ -135,6 +138,7 @@ data class VideoQualityOption(val id: String, val label: String, val selector: S
 
 private val DEFAULT_VIDEO_QUALITIES = listOf(
     VideoQualityOption("best", "Terbaik", "bestvideo+bestaudio/best"),
+    VideoQualityOption("4320", "8K", "bestvideo[height<=4320]+bestaudio/best[height<=4320]/best"),
     VideoQualityOption("2160", "4K", "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best"),
     VideoQualityOption("1440", "2K", "bestvideo[height<=1440]+bestaudio/best[height<=1440]/best"),
     VideoQualityOption("1080", "1080p", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"),
@@ -164,15 +168,32 @@ data class HistoryItem(
 
 data class MediaPreview(
     val sourceUrl: String,
+    val platform: String,
     val title: String,
     val uploader: String,
     val durationSec: Long,
+    val videoWidth: Int,
+    val videoHeight: Int,
+    val maxFps: Int,
+    val hasHdr: Boolean,
+    val videoExts: List<String>,
+    val audioExts: List<String>,
     val thumbnailUrl: String?,
     val previewStreamUrl: String?,
     val previewHeight: Int,
     val httpHeaders: Map<String, String>,
     val availableQualities: List<VideoQualityOption>
-)
+) {
+    val aspectRatio: Float
+        get() = if (videoWidth > 0 && videoHeight > 0) {
+            (videoWidth.toFloat() / videoHeight.toFloat()).coerceIn(9f / 16f, 21f / 9f)
+        } else {
+            16f / 9f
+        }
+
+    val isVertical: Boolean
+        get() = videoWidth > 0 && videoHeight > 0 && videoHeight > videoWidth
+}
 
 class MainActivity : ComponentActivity() {
     private val sharedUrlState = mutableStateOf("")
@@ -287,9 +308,10 @@ private fun ZxDownloaderScreen(
     }
     var useAria2 by remember { mutableStateOf(prefs.getBoolean(KEY_USE_ARIA2, false)) }
     var embedThumb by remember { mutableStateOf(prefs.getBoolean(KEY_EMBED_THUMB, true)) }
-    var cookiesStatus by remember {
-        mutableStateOf(formatCookiesStatus(cookiesFile))
-    }
+    var cookiesStatus by remember { mutableStateOf(formatCookiesStatus(cookiesFile)) }
+
+    // Computed in screen scope so both header pill and Settings dialog can read it
+    val hasCookies = cookiesFile.exists() && cookiesFile.length() > 0L
 
     val history = remember { mutableStateListOf<HistoryItem>().apply { addAll(loadHistory(prefs)) } }
 
@@ -316,6 +338,17 @@ private fun ZxDownloaderScreen(
         history.add(0, HistoryItem(UUID.randomUUID().toString(), url, label, status, ts))
         if (history.size > 30) history.removeAt(history.lastIndex)
         saveHistory(prefs, history)
+    }
+
+    fun friendlyErrorMessage(raw: String?): String {
+        val msg = raw.orEmpty()
+        if (msg.contains("empty media response", ignoreCase = true) ||
+            msg.contains("login required", ignoreCase = true) ||
+            msg.contains("rate-limit", ignoreCase = true)
+        ) {
+            return "Akses ditolak platform (sering terjadi di IG). Impor cookies.txt di Pengaturan lalu coba lagi."
+        }
+        return msg.take(120).ifBlank { "Gagal memproses tautan" }
     }
 
     fun runYtDlpUpdate(silent: Boolean) {
@@ -380,8 +413,7 @@ private fun ZxDownloaderScreen(
                     val response = YoutubeDL.getInstance().execute(req)
                     val out = response.out.trim()
                     if (out.isBlank()) error("Respons info kosong")
-                    val parsed = parseMediaPreview(cleanUrl, out)
-                    Result.success(parsed)
+                    Result.success(parseMediaPreview(cleanUrl, out))
                 } catch (e: Throwable) {
                     Result.failure(e)
                 }
@@ -399,13 +431,13 @@ private fun ZxDownloaderScreen(
                     "Preview siap · pilih resolusi lalu download"
                 }
             }.onFailure { err ->
-                previewError = err.message?.take(120) ?: "Gagal memuat info"
-                statusText = "Gagal cek preview: ${err.message?.take(90)}"
+                val friendly = friendlyErrorMessage(err.message)
+                previewError = friendly
+                statusText = "Gagal cek preview: $friendly"
             }
         }
     }
 
-    // Consume share intent link
     LaunchedEffect(incomingUrl) {
         if (incomingUrl.isNotBlank()) {
             urlInput = incomingUrl
@@ -413,12 +445,11 @@ private fun ZxDownloaderScreen(
             if (engineState is EngineState.Ready) {
                 fetchPreview(incomingUrl)
             } else {
-                statusText = "Tautan siap — tekan Cek Preview saat engine siap"
+                statusText = "Tautan siap — tekan Preview saat engine siap"
             }
         }
     }
 
-    // Automatic yt-dlp update check when engine is ready
     LaunchedEffect(engineState) {
         if (engineState is EngineState.Ready && updateInterval.millis > 0L) {
             val last = prefs.getLong(KEY_LAST_UPDATE, 0L)
@@ -441,7 +472,6 @@ private fun ZxDownloaderScreen(
         }
         if (isDownloading) return
 
-        // Stop live preview stream to free bandwidth & decoder
         isClipPlaying = false
 
         val pid = "zx_${System.currentTimeMillis()}"
@@ -525,7 +555,7 @@ private fun ZxDownloaderScreen(
                 Toast.makeText(context, "Download selesai", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
                 val isCancel = err.message == "Dibatalkan"
-                statusText = if (isCancel) "Unduhan dibatalkan" else "Gagal: ${err.message?.take(90)}"
+                statusText = if (isCancel) "Unduhan dibatalkan" else "Gagal: ${friendlyErrorMessage(err.message)}"
                 pushHistory(cleanUrl, formatLabel, if (isCancel) "Batal" else "Gagal")
             }
         }
@@ -589,11 +619,10 @@ private fun ZxDownloaderScreen(
 
         // Engine status pill
         val (dotColor, engineLabel) = when (val st = engineState) {
-            is EngineState.Initializing -> Color(0xFFE0B45D) to "Menyiapkan yt-dlp lokal..."
+            is EngineState.Initializing -> AccentWarn to "Menyiapkan yt-dlp lokal..."
             is EngineState.Ready -> AccentOk to "Engine siap · yt-dlp ${st.ytdlpVersion}"
             is EngineState.Error -> AccentErr to "Error engine: ${st.message.take(40)}"
         }
-        val hasCookies = cookiesFile.exists() && cookiesFile.length() > 0L
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -710,7 +739,7 @@ private fun ZxDownloaderScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Mengambil info video...", fontSize = 12.sp, color = TextMuted)
+                    Text("Mengambil info & format video...", fontSize = 12.sp, color = TextMuted)
                     Spacer(modifier = Modifier.height(8.dp))
                     LinearProgressIndicator(
                         modifier = Modifier
@@ -733,38 +762,53 @@ private fun ZxDownloaderScreen(
                     .background(BgSurface)
                     .border(1.dp, BorderLine, RoundedCornerShape(12.dp))
             ) {
+                // Adaptive aspect ratio container (9:16 for Shorts/TikTok/Reels, 16:9 for landscape)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(190.dp)
-                        .background(Color.Black)
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
                 ) {
-                    if (isClipPlaying && info.previewStreamUrl != null) {
-                        LoopingVideoPreview(
-                            streamUrl = info.previewStreamUrl,
-                            headers = info.httpHeaders,
-                            clipTo30s = isLongVideo,
-                            muted = isMuted,
-                            onPlaybackError = {
-                                isClipPlaying = false
-                                previewError = "Stream preview tidak didukung, menampilkan thumbnail"
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (info.isVertical) {
+                                    Modifier
+                                        .heightIn(max = 380.dp)
+                                        .aspectRatio(info.aspectRatio)
+                                } else {
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(info.aspectRatio)
+                                }
+                            )
+                            .background(Color.Black)
+                    ) {
+                        if (isClipPlaying && info.previewStreamUrl != null) {
+                            LoopingVideoPreview(
+                                streamUrl = info.previewStreamUrl,
+                                headers = info.httpHeaders,
+                                clipTo30s = isLongVideo,
+                                muted = isMuted,
+                                onPlaybackError = {
+                                    isClipPlaying = false
+                                    previewError = "Stream preview tidak didukung CDN ini, menampilkan thumbnail"
+                                }
+                            )
+                        } else if (!info.thumbnailUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = info.thumbnailUrl,
+                                contentDescription = "Thumbnail",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text("Preview tidak tersedia", fontSize = 12.sp, color = TextMuted)
                             }
-                        )
-                    } else if (!info.thumbnailUrl.isNullOrBlank()) {
-                        AsyncImage(
-                            model = info.thumbnailUrl,
-                            contentDescription = "Thumbnail",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("Preview tidak tersedia", fontSize = 12.sp, color = TextMuted)
                         }
-                    }
 
-                    // Bottom-left badge: duration & preview cap info
-                    if (info.durationSec > 0L) {
+                        // Bottom-left badge
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
@@ -773,65 +817,66 @@ private fun ZxDownloaderScreen(
                                 .background(Color(0xCC000000))
                                 .padding(horizontal = 7.dp, vertical = 3.dp)
                         ) {
-                            val badge = if (isClipPlaying && isLongVideo) {
-                                "Cuplikan 30 dtk · ${formatDuration(info.durationSec)}"
-                            } else if (isClipPlaying && info.previewHeight > 0) {
-                                "Loop ${info.previewHeight}p · ${formatDuration(info.durationSec)}"
-                            } else {
-                                formatDuration(info.durationSec)
+                            val durLabel = if (info.durationSec > 0L) formatDuration(info.durationSec) else ""
+                            val badge = when {
+                                isClipPlaying && isLongVideo -> "Cuplikan 30 dtk · $durLabel"
+                                isClipPlaying && info.previewHeight > 0 -> "Loop ${info.previewHeight}p" + if (durLabel.isNotBlank()) " · $durLabel" else ""
+                                durLabel.isNotBlank() -> durLabel
+                                else -> if (info.isVertical) "9:16" else "16:9"
                             }
                             Text(badge, fontSize = 10.sp, color = AccentWhite)
                         }
-                    }
 
-                    // Top-right mute/play controls
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (isClipPlaying) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xCC000000))
-                                    .clickable { isMuted = !isMuted }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    if (isMuted) "Mute" else "Suara ON",
-                                    fontSize = 10.sp,
-                                    color = AccentWhite
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xCC000000))
-                                    .clickable { isClipPlaying = false }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text("Stop", fontSize = 10.sp, color = AccentWhite)
-                            }
-                        } else if (info.previewStreamUrl != null) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xCC000000))
-                                    .clickable { isClipPlaying = true }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    if (isLongVideo) "Putar Cuplikan (30 dtk)" else "Putar Preview",
-                                    fontSize = 10.sp,
-                                    color = AccentWhite
-                                )
+                        // Top-right mute/play controls
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (isClipPlaying) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xCC000000))
+                                        .clickable { isMuted = !isMuted }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        if (isMuted) "Mute" else "Suara ON",
+                                        fontSize = 10.sp,
+                                        color = AccentWhite
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xCC000000))
+                                        .clickable { isClipPlaying = false }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Stop", fontSize = 10.sp, color = AccentWhite)
+                                }
+                            } else if (info.previewStreamUrl != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xCC000000))
+                                        .clickable { isClipPlaying = true }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        if (isLongVideo) "Putar Cuplikan (30 dtk)" else "Putar Preview",
+                                        fontSize = 10.sp,
+                                        color = AccentWhite
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
+                // Title & Format Info Panel
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text(
                         text = info.title,
@@ -841,19 +886,50 @@ private fun ZxDownloaderScreen(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (info.uploader.isNotBlank()) {
+                    if (info.uploader.isNotBlank() || info.platform.isNotBlank()) {
                         Spacer(modifier = Modifier.height(2.dp))
+                        val meta = listOfNotNull(
+                            info.platform.takeIf { it.isNotBlank() },
+                            info.uploader.takeIf { it.isNotBlank() }
+                        ).joinToString(" · ")
                         Text(
-                            text = info.uploader,
+                            text = meta,
                             fontSize = 11.sp,
                             color = TextMuted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Badges: HDR, High FPS, Resolution / Aspect Ratio
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (info.videoWidth > 0 && info.videoHeight > 0) {
+                            InfoTag("${info.videoWidth}×${info.videoHeight}")
+                        }
+                        if (info.hasHdr) {
+                            InfoTag("HDR", highlight = true)
+                        }
+                        if (info.maxFps >= 50) {
+                            InfoTag("${info.maxFps}fps", highlight = info.maxFps >= 100)
+                        }
+                        if (info.videoExts.isNotEmpty()) {
+                            InfoTag("Video: ${info.videoExts.joinToString("/")}")
+                        }
+                        if (info.audioExts.isNotEmpty()) {
+                            InfoTag("Audio: ${info.audioExts.joinToString("/")}")
+                        }
+                    }
+
                     if (!previewError.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(previewError!!, fontSize = 10.sp, color = Color(0xFFE0B45D))
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(previewError!!, fontSize = 10.sp, color = AccentWarn)
                     }
                 }
             }
@@ -889,7 +965,7 @@ private fun ZxDownloaderScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Quality chips (horizontal scroll so 8K/4K/2K/1080p/720p/480p all fit nicely)
+        // Quality chips
         Text("Kualitas", fontSize = 12.sp, color = TextMuted, fontWeight = FontWeight.Medium)
         Spacer(modifier = Modifier.height(6.dp))
         if (mode == DownloadMode.VIDEO) {
@@ -1068,7 +1144,6 @@ private fun ZxDownloaderScreen(
         Spacer(modifier = Modifier.height(24.dp))
     }
 
-    val hasCookies = cookiesFile.exists() && cookiesFile.length() > 0L
     if (showSettings) {
         Dialog(onDismissRequest = { showSettings = false }) {
             Column(
@@ -1215,6 +1290,28 @@ private fun ZxDownloaderScreen(
     }
 }
 
+@Composable
+private fun InfoTag(text: String, highlight: Boolean = false) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (highlight) Color(0xFF2B281B) else BgChip)
+            .border(
+                1.dp,
+                if (highlight) AccentWarn else BorderLine,
+                RoundedCornerShape(6.dp)
+            )
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = text,
+            fontSize = 10.sp,
+            fontWeight = if (highlight) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (highlight) AccentWarn else TextMuted
+        )
+    }
+}
+
 @OptIn(UnstableApi::class)
 @Composable
 private fun LoopingVideoPreview(
@@ -1228,12 +1325,17 @@ private fun LoopingVideoPreview(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val player = remember(streamUrl, clipTo30s) {
-        val dataSourceFactory = DefaultHttpDataSource.Factory().apply {
-            if (headers.isNotEmpty()) {
-                setDefaultRequestProperties(headers)
+        val dataSourceFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .apply {
+                if (headers.isNotEmpty()) {
+                    setDefaultRequestProperties(headers)
+                }
+                val ua = headers.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value
+                if (!ua.isNullOrBlank()) {
+                    setUserAgent(ua)
+                }
             }
-            headers["User-Agent"]?.let { setUserAgent(it) }
-        }
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val itemBuilder = MediaItem.Builder().setUri(streamUrl)
         if (clipTo30s) {
@@ -1284,7 +1386,7 @@ private fun LoopingVideoPreview(
         factory = { ctx ->
             PlayerView(ctx).apply {
                 useController = false
-                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                 layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -1297,26 +1399,41 @@ private fun LoopingVideoPreview(
     )
 }
 
-private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPreview {
-    val root = JSONObject(jsonString)
-    val title = root.optString("title", "Video")
-    val uploader = root.optString("uploader", root.optString("extractor_key", ""))
-    val durationSec = root.optLong("duration", 0L)
-    val thumbnail = root.optString("thumbnail").takeIf { it.isNotBlank() }
-
-    val headersMap = mutableMapOf<String, String>()
-    root.optJSONObject("http_headers")?.let { hObj ->
+private fun parseHeaders(obj: JSONObject?): Map<String, String> {
+    val map = mutableMapOf<String, String>()
+    obj?.let { hObj ->
         val keys = hObj.keys()
         while (keys.hasNext()) {
             val k = keys.next()
             val v = hObj.optString(k)
-            if (v.isNotBlank()) headersMap[k] = v
+            if (v.isNotBlank()) map[k] = v
         }
     }
+    return map
+}
+
+private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPreview {
+    val root = JSONObject(jsonString)
+    val platform = root.optString("extractor_key", "")
+    val title = root.optString("title", "Video")
+    val uploader = root.optString("uploader", "")
+    val durationSec = root.optLong("duration", 0L)
+    val thumbnail = root.optString("thumbnail").takeIf { it.isNotBlank() }
+
+    val rootHeaders = parseHeaders(root.optJSONObject("http_headers"))
+
+    var bestWidth = root.optInt("width", 0)
+    var bestHeight = root.optInt("height", 0)
+    var maxFps = root.optDouble("fps", 0.0).toInt()
+    var hasHdr = isHdrRange(root.optString("dynamic_range", ""))
 
     val heights = sortedSetOf<Int>(reverseOrder())
+    val videoExtsSet = linkedSetOf<String>()
+    val audioExtsSet = linkedSetOf<String>()
+
     var bestPreviewUrl: String? = null
     var bestPreviewHeight = 0
+    var bestPreviewHeaders: Map<String, String> = emptyMap()
 
     val formats = root.optJSONArray("formats")
     if (formats != null) {
@@ -1324,20 +1441,35 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
             val f = formats.optJSONObject(i) ?: continue
             val vcodec = f.optString("vcodec", "none")
             val acodec = f.optString("acodec", "none")
+            val width = f.optInt("width", 0)
             val height = f.optInt("height", 0)
-            val ext = f.optString("ext", "")
+            val fps = f.optDouble("fps", 0.0).toInt()
+            val dynRange = f.optString("dynamic_range", "")
+            val ext = f.optString("ext", "").uppercase(Locale.ROOT)
             val url = f.optString("url")
+
+            if (isHdrRange(dynRange)) hasHdr = true
+            if (fps > maxFps) maxFps = fps
 
             if (vcodec != "none" && height > 0) {
                 heights.add(height)
+                if (height > bestHeight || (height == bestHeight && width > bestWidth)) {
+                    bestHeight = height
+                    bestWidth = width
+                }
+                if (ext.isNotBlank() && ext != "MHTML") videoExtsSet.add(ext)
+            }
+            if (acodec != "none" && ext.isNotBlank() && ext != "MHTML") {
+                if (vcodec == "none") audioExtsSet.add(ext)
             }
 
             // Pick best progressive stream (video + audio together) capped at <= 720p for preview
             if (vcodec != "none" && acodec != "none" && url.startsWith("http") && height in 1..720) {
-                val isPreferredExt = ext == "mp4"
+                val isPreferredExt = ext == "MP4"
                 if (height > bestPreviewHeight || (height == bestPreviewHeight && isPreferredExt)) {
                     bestPreviewHeight = height
                     bestPreviewUrl = url
+                    bestPreviewHeaders = parseHeaders(f.optJSONObject("http_headers"))
                 }
             }
         }
@@ -1351,8 +1483,26 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
         }
     }
 
+    // Merge root headers + selected format headers (fixes TikTok CDN 403)
+    val mergedHeaders = LinkedHashMap<String, String>()
+    mergedHeaders.putAll(rootHeaders)
+    mergedHeaders.putAll(bestPreviewHeaders)
+
+    // Ensure MP3 is always noted as conversion target via FFmpeg
+    if (audioExtsSet.isEmpty()) {
+        audioExtsSet.add("M4A")
+    }
+
     // Build dynamic resolution chips (supports 8K, 4K, 2K, 1080p, 720p, 480p, 360p)
-    val tiers = listOf(4320 to "8K", 2160 to "4K", 1440 to "2K", 1080 to "1080p", 720 to "720p", 480 to "480p", 360 to "360p")
+    val tiers = listOf(
+        4320 to "8K",
+        2160 to "4K",
+        1440 to "2K",
+        1080 to "1080p",
+        720 to "720p",
+        480 to "480p",
+        360 to "360p"
+    )
     val available = mutableListOf(
         VideoQualityOption("best", "Terbaik", "bestvideo+bestaudio/best")
     )
@@ -1375,15 +1525,28 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
 
     return MediaPreview(
         sourceUrl = sourceUrl,
+        platform = platform,
         title = title,
         uploader = uploader,
         durationSec = durationSec,
+        videoWidth = bestWidth,
+        videoHeight = bestHeight,
+        maxFps = maxFps,
+        hasHdr = hasHdr,
+        videoExts = videoExtsSet.take(4),
+        audioExts = audioExtsSet.take(4),
         thumbnailUrl = thumbnail,
         previewStreamUrl = bestPreviewUrl,
         previewHeight = bestPreviewHeight,
-        httpHeaders = headersMap,
+        httpHeaders = mergedHeaders,
         availableQualities = available
     )
+}
+
+private fun isHdrRange(dynamicRange: String): Boolean {
+    if (dynamicRange.isBlank()) return false
+    val d = dynamicRange.uppercase(Locale.ROOT)
+    return d.contains("HDR") || d.contains("DV") || d.contains("PQ") || d.contains("HLG")
 }
 
 private fun formatDuration(seconds: Long): String {
