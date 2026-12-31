@@ -174,7 +174,7 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val raw = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-            val url = Regex("https?://\S+").find(raw)?.value ?: raw.trim()
+            val url = Regex("https?://\\S+").find(raw)?.value ?: raw.trim()
             if (url.isNotBlank()) {
                 sharedUrlState.value = url
             }
