@@ -13,7 +13,6 @@
     <application
         android:name=".ZxDownloaderApp"
         android:allowBackup="true"
-        android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher"
         android:label="ZX Downloader"
         android:requestLegacyExternalStorage="true"

@@ -11,8 +11,8 @@ android {
         applicationId = "com.zx.downloader"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0-alpha"
+        versionCode = 2
+        versionName = "0.2.0-alpha"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -64,4 +64,9 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
     implementation("io.github.junkfood02.youtubedl-android:aria2c:0.18.1")
+
+    // Live video preview (ExoPlayer) & thumbnail fallback (Coil)
+    implementation("androidx.media3:media3-exoplayer:1.4.1")
+    implementation("androidx.media3:media3-ui:1.4.1")
+    implementation("io.coil-kt:coil-compose:2.6.0")
 }
