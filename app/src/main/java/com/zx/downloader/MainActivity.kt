@@ -1662,8 +1662,7 @@ private fun InstagramLoginDialog(
                     )
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        "1. Tekan tombol "Simpan Sesi" di kanan atas untuk otomatis menyimpan cookies ke lokal HP.
-" +
+                        "1. Tekan tombol \"Simpan Sesi\" di kanan atas untuk otomatis menyimpan cookies ke lokal HP.\n" +
                             "2. Jika ingin cara manual: ekspor cookies.txt (format Netscape) dari browser lalu buka Pengaturan → Impor cookies.txt.",
                         fontSize = 11.sp,
                         color = TextInk,
