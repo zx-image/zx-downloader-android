@@ -11,8 +11,8 @@ android {
         applicationId = "com.zx.downloader"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3.0-alpha"
+        versionCode = 4
+        versionName = "0.4.0-alpha"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

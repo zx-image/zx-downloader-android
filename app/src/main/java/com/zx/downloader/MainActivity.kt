@@ -1,6 +1,7 @@
 package com.zx.downloader
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -76,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -93,14 +99,20 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 // Monochrome dark palette matching ZX Grade
 private val BgRoot = Color(0xFF111113)
@@ -122,7 +134,7 @@ private const val KEY_EMBED_THUMB = "embed_thumb"
 private const val KEY_HISTORY = "download_history"
 private const val COOKIES_FILENAME = "cookies.txt"
 
-private const val VERSION_LABEL = "v0.3.0-alpha"
+private const val VERSION_LABEL = "v0.4.0-alpha"
 private const val DEVELOPER_LABEL = "Developer by zx-image"
 
 // Preview caps to protect data quota
@@ -182,7 +194,8 @@ data class MediaPreview(
     val previewStreamUrl: String?,
     val previewHeight: Int,
     val httpHeaders: Map<String, String>,
-    val availableQualities: List<VideoQualityOption>
+    val availableQualities: List<VideoQualityOption>,
+    val directSniffed: Boolean = false
 ) {
     val aspectRatio: Float
         get() = if (videoWidth > 0 && videoHeight > 0) {
@@ -290,6 +303,7 @@ private fun ZxDownloaderScreen(
     var isClipPlaying by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(true) }
     var previewError by remember { mutableStateOf<String?>(null) }
+    var showIgFallbackButton by remember { mutableStateOf(false) }
 
     var isDownloading by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
@@ -297,6 +311,8 @@ private fun ZxDownloaderScreen(
     var currentProcessId by remember { mutableStateOf<String?>(null) }
 
     var showSettings by remember { mutableStateOf(false) }
+    var showIgWarningDialog by remember { mutableStateOf(false) }
+    var showIgLoginWebView by remember { mutableStateOf(false) }
     var isUpdating by remember { mutableStateOf(false) }
     var updateStatus by remember { mutableStateOf("") }
     var updateInterval by remember {
@@ -308,10 +324,9 @@ private fun ZxDownloaderScreen(
     }
     var useAria2 by remember { mutableStateOf(prefs.getBoolean(KEY_USE_ARIA2, false)) }
     var embedThumb by remember { mutableStateOf(prefs.getBoolean(KEY_EMBED_THUMB, true)) }
-    var cookiesStatus by remember { mutableStateOf(formatCookiesStatus(cookiesFile)) }
-
-    // Computed in screen scope so both header pill and Settings dialog can read it
-    val hasCookies = cookiesFile.exists() && cookiesFile.length() > 0L
+    var cookiesVersion by remember { mutableStateOf(0) }
+    val cookiesStatus = remember(cookiesVersion) { formatCookiesStatus(cookiesFile) }
+    val hasCookies = remember(cookiesVersion) { cookiesFile.exists() && cookiesFile.length() > 0L }
 
     val history = remember { mutableStateListOf<HistoryItem>().apply { addAll(loadHistory(prefs)) } }
 
@@ -325,7 +340,7 @@ private fun ZxDownloaderScreen(
                         input.copyTo(output)
                     }
                 } ?: error("Tidak bisa membaca file")
-                cookiesStatus = formatCookiesStatus(cookiesFile)
+                cookiesVersion++
                 Toast.makeText(context, "cookies.txt berhasil diimpor", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
                 Toast.makeText(context, "Gagal impor cookies: ${err.message}", Toast.LENGTH_SHORT).show()
@@ -340,13 +355,23 @@ private fun ZxDownloaderScreen(
         saveHistory(prefs, history)
     }
 
+    fun isInstagramUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        return lower.contains("instagram.com") || lower.contains("instagr.am")
+    }
+
+    fun isAuthFailure(raw: String?): Boolean {
+        val msg = raw.orEmpty()
+        return msg.contains("empty media response", ignoreCase = true) ||
+            msg.contains("login required", ignoreCase = true) ||
+            msg.contains("rate-limit", ignoreCase = true) ||
+            msg.contains("requested content is not available", ignoreCase = true)
+    }
+
     fun friendlyErrorMessage(raw: String?): String {
         val msg = raw.orEmpty()
-        if (msg.contains("empty media response", ignoreCase = true) ||
-            msg.contains("login required", ignoreCase = true) ||
-            msg.contains("rate-limit", ignoreCase = true)
-        ) {
-            return "Akses ditolak platform (sering terjadi di IG). Impor cookies.txt di Pengaturan lalu coba lagi."
+        if (isAuthFailure(msg)) {
+            return "Akses ditolak Instagram. Coba Hubungkan Akun IG di Pengaturan (tanpa file manual)."
         }
         return msg.take(120).ifBlank { "Gagal memproses tautan" }
     }
@@ -396,6 +421,7 @@ private fun ZxDownloaderScreen(
         isFetchingPreview = true
         isClipPlaying = false
         previewError = null
+        showIgFallbackButton = false
         preview = null
         statusText = "Mengambil info & preview..."
 
@@ -419,19 +445,63 @@ private fun ZxDownloaderScreen(
                 }
             }
 
-            isFetchingPreview = false
-            res.onSuccess { info ->
+            if (res.isSuccess) {
+                val info = res.getOrThrow()
+                isFetchingPreview = false
                 preview = info
                 qualityOptions = info.availableQualities
                 selectedQuality = info.availableQualities.first()
-                isClipPlaying = info.durationSec in 1L..AUTO_PLAY_MAX_SECONDS && info.previewStreamUrl != null
+                isClipPlaying = (info.durationSec == 0L || info.durationSec <= AUTO_PLAY_MAX_SECONDS) &&
+                    info.previewStreamUrl != null
                 statusText = if (info.durationSec > AUTO_PLAY_MAX_SECONDS) {
                     "Video panjang (${formatDuration(info.durationSec)}) · ketuk putar cuplikan 30 dtk"
                 } else {
                     "Preview siap · pilih resolusi lalu download"
                 }
-            }.onFailure { err ->
-                val friendly = friendlyErrorMessage(err.message)
+            } else {
+                val errMsg = res.exceptionOrNull()?.message
+                // Automatic Hidden WebView Sniffer fallback for Instagram (no login needed)
+                if (isInstagramUrl(cleanUrl)) {
+                    statusText = "Mencoba jalur cadangan Instagram (tanpa login)..."
+                    val sniffedUrl = sniffInstagramVideoUrl(context, cleanUrl)
+                    isFetchingPreview = false
+                    if (!sniffedUrl.isNullOrBlank()) {
+                        val fallbackPreview = MediaPreview(
+                            sourceUrl = cleanUrl,
+                            platform = "Instagram (WebView)",
+                            title = "Video Instagram",
+                            uploader = "instagram.com",
+                            durationSec = 0L,
+                            videoWidth = 720,
+                            videoHeight = 1280,
+                            maxFps = 0,
+                            hasHdr = false,
+                            videoExts = listOf("MP4"),
+                            audioExts = listOf("M4A"),
+                            thumbnailUrl = null,
+                            previewStreamUrl = sniffedUrl,
+                            previewHeight = 720,
+                            httpHeaders = mapOf(
+                                "User-Agent" to DEFAULT_MOBILE_UA,
+                                "Referer" to "https://www.instagram.com/"
+                            ),
+                            availableQualities = listOf(
+                                VideoQualityOption("best", "Terbaik", "direct")
+                            ),
+                            directSniffed = true
+                        )
+                        preview = fallbackPreview
+                        qualityOptions = fallbackPreview.availableQualities
+                        selectedQuality = fallbackPreview.availableQualities.first()
+                        isClipPlaying = true
+                        statusText = "Berhasil lewat jalur cadangan IG · siap preview & download"
+                        return@launch
+                    }
+                    showIgFallbackButton = true
+                } else {
+                    isFetchingPreview = false
+                }
+                val friendly = friendlyErrorMessage(errMsg)
                 previewError = friendly
                 statusText = "Gagal cek preview: $friendly"
             }
@@ -466,7 +536,7 @@ private fun ZxDownloaderScreen(
             statusText = "Masukkan tautan valid (diawali http/https)"
             return
         }
-        if (engineState !is EngineState.Ready) {
+        if (engineState !is EngineState.Ready && preview?.directSniffed != true) {
             statusText = "Engine masih disiapkan, tunggu sebentar..."
             return
         }
@@ -486,6 +556,7 @@ private fun ZxDownloaderScreen(
             audioQuality.label
         }
 
+        val currentPreview = preview
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 try {
@@ -494,6 +565,25 @@ private fun ZxDownloaderScreen(
                         "ZXDownloader"
                     )
                     if (!outDir.exists()) outDir.mkdirs()
+
+                    // Direct download path if sniffed via Hidden WebView Sniffer
+                    if (mode == DownloadMode.VIDEO &&
+                        currentPreview?.directSniffed == true &&
+                        currentPreview.sourceUrl == cleanUrl &&
+                        !currentPreview.previewStreamUrl.isNullOrBlank()
+                    ) {
+                        val destFile = File(outDir, "IG_${System.currentTimeMillis()}.mp4")
+                        downloadDirectFile(
+                            urlString = currentPreview.previewStreamUrl,
+                            headers = currentPreview.httpHeaders,
+                            dest = destFile
+                        ) { p ->
+                            progress = p
+                            statusText = "Mengunduh ${(p * 100).toInt()}% (jalur langsung IG)"
+                        }
+                        MediaScannerConnection.scanFile(context, arrayOf(destFile.absolutePath), null, null)
+                        return@withContext Result.success("Selesai tersimpan di Download/ZXDownloader")
+                    }
 
                     val request = YoutubeDLRequest(cleanUrl).apply {
                         addOption("--no-mtime")
@@ -551,10 +641,14 @@ private fun ZxDownloaderScreen(
             result.onSuccess { msg ->
                 progress = 1f
                 statusText = msg
+                showIgFallbackButton = false
                 pushHistory(cleanUrl, formatLabel, "Selesai")
                 Toast.makeText(context, "Download selesai", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
                 val isCancel = err.message == "Dibatalkan"
+                if (!isCancel && isInstagramUrl(cleanUrl) && isAuthFailure(err.message)) {
+                    showIgFallbackButton = true
+                }
                 statusText = if (isCancel) "Unduhan dibatalkan" else "Gagal: ${friendlyErrorMessage(err.message)}"
                 pushHistory(cleanUrl, formatLabel, if (isCancel) "Batal" else "Gagal")
             }
@@ -714,6 +808,7 @@ private fun ZxDownloaderScreen(
                     preview = null
                     isClipPlaying = false
                     previewError = null
+                    showIgFallbackButton = false
                     qualityOptions = DEFAULT_VIDEO_QUALITIES
                     selectedQuality = DEFAULT_VIDEO_QUALITIES.first()
                     progress = 0f
@@ -723,6 +818,23 @@ private fun ZxDownloaderScreen(
                 modifier = Modifier.weight(1f)
             ) {
                 Text("Hapus", fontSize = 12.sp, color = TextMuted)
+            }
+        }
+
+        // Quick Instagram login CTA if IG blocked without cookies
+        if (showIgFallbackButton && !hasCookies) {
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = { showIgWarningDialog = true },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(
+                    "Instagram minta login — Hubungkan Akun IG",
+                    fontSize = 12.sp,
+                    color = AccentWarn,
+                    fontWeight = FontWeight.Medium
+                )
             }
         }
 
@@ -739,7 +851,7 @@ private fun ZxDownloaderScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Mengambil info & format video...", fontSize = 12.sp, color = TextMuted)
+                    Text(statusText, fontSize = 12.sp, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(modifier = Modifier.height(8.dp))
                     LinearProgressIndicator(
                         modifier = Modifier
@@ -762,7 +874,6 @@ private fun ZxDownloaderScreen(
                     .background(BgSurface)
                     .border(1.dp, BorderLine, RoundedCornerShape(12.dp))
             ) {
-                // Adaptive aspect ratio container (9:16 for Shorts/TikTok/Reels, 16:9 for landscape)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -903,7 +1014,6 @@ private fun ZxDownloaderScreen(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Badges: HDR, High FPS, Resolution / Aspect Ratio
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1051,7 +1161,6 @@ private fun ZxDownloaderScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Progress + Status
         LinearProgressIndicator(
             progress = { progress },
             modifier = Modifier
@@ -1072,7 +1181,6 @@ private fun ZxDownloaderScreen(
 
         Spacer(modifier = Modifier.height(18.dp))
 
-        // History
         Text(
             "Riwayat Terbaru",
             fontSize = 13.sp,
@@ -1152,6 +1260,7 @@ private fun ZxDownloaderScreen(
                     .clip(RoundedCornerShape(16.dp))
                     .background(BgSurface)
                     .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
+                    .verticalScroll(rememberScrollState())
                     .padding(18.dp)
             ) {
                 Text("Pengaturan", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
@@ -1207,11 +1316,30 @@ private fun ZxDownloaderScreen(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Cookies section for Instagram
-                Text("Cookies (untuk Instagram)", fontSize = 12.sp, color = TextMuted)
+                // Instagram Login & Cookies section
+                Text("Instagram (Opsional)", fontSize = 12.sp, color = TextMuted)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(cookiesStatus, fontSize = 11.sp, color = if (hasCookies) AccentOk else TextMuted)
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Button(
+                    onClick = {
+                        showSettings = false
+                        showIgWarningDialog = true
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = BgChip, contentColor = TextInk)
+                ) {
+                    Text(
+                        if (hasCookies) "Perbarui Sesi Login IG" else "Hubungkan Akun IG",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(6.dp))
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { cookiesPickerLauncher.launch(arrayOf("text/*", "*/*")) },
@@ -1223,9 +1351,13 @@ private fun ZxDownloaderScreen(
                     if (hasCookies) {
                         OutlinedButton(
                             onClick = {
-                                runCatching { cookiesFile.delete() }
-                                cookiesStatus = formatCookiesStatus(cookiesFile)
-                                Toast.makeText(context, "Cookies dihapus", Toast.LENGTH_SHORT).show()
+                                runCatching {
+                                    cookiesFile.delete()
+                                    CookieManager.getInstance().removeAllCookies(null)
+                                    CookieManager.getInstance().flush()
+                                }
+                                cookiesVersion++
+                                Toast.makeText(context, "Sesi & cookies dihapus", Toast.LENGTH_SHORT).show()
                             },
                             shape = RoundedCornerShape(10.dp)
                         ) {
@@ -1286,6 +1418,174 @@ private fun ZxDownloaderScreen(
                     Text("Tutup", fontSize = 12.sp, color = TextInk)
                 }
             }
+        }
+    }
+
+    // Transparency Warning Dialog before In-App Instagram Login
+    if (showIgWarningDialog) {
+        Dialog(onDismissRequest = { showIgWarningDialog = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(BgSurface)
+                    .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
+                    .padding(18.dp)
+            ) {
+                Text(
+                    "Catatan Sebelum Login Instagram",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextInk
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                val notes = listOf(
+                    "Login dilakukan langsung di halaman resmi instagram.com.",
+                    "Aplikasi tidak menyimpan username/password dan tidak mengirim data ke server mana pun.",
+                    "Hanya sesi login (cookies) yang disimpan lokal di HP untuk membuka unduhan Instagram.",
+                    "Disarankan memakai akun cadangan, karena penggunaan berlebihan bisa memicu pembatasan dari Instagram.",
+                    "Kamu bisa menekan Hapus di Pengaturan kapan saja untuk menghapus sesi."
+                )
+                notes.forEach { line ->
+                    Row(modifier = Modifier.padding(vertical = 3.dp)) {
+                        Text("• ", fontSize = 12.sp, color = AccentWarn)
+                        Text(line, fontSize = 12.sp, color = TextMuted, lineHeight = 16.sp)
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { showIgWarningDialog = false },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Batal", fontSize = 12.sp, color = TextMuted)
+                    }
+                    Button(
+                        onClick = {
+                            showIgWarningDialog = false
+                            showIgLoginWebView = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentWhite, contentColor = BgRoot)
+                    ) {
+                        Text("Lanjut Login", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+
+    // In-App Instagram Login WebView Dialog
+    if (showIgLoginWebView) {
+        InstagramLoginDialog(
+            onDismiss = { showIgLoginWebView = false },
+            onSaveCookies = { netscapeCookies ->
+                runCatching {
+                    cookiesFile.writeText(netscapeCookies)
+                    cookiesVersion++
+                    showIgFallbackButton = false
+                    showIgLoginWebView = false
+                    Toast.makeText(context, "Sesi Instagram tersimpan lokal", Toast.LENGTH_SHORT).show()
+                    if (isInstagramUrl(urlInput)) {
+                        fetchPreview(urlInput)
+                    }
+                }.onFailure { err ->
+                    Toast.makeText(context, "Gagal menyimpan sesi: ${err.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun InstagramLoginDialog(
+    onDismiss: () -> Unit,
+    onSaveCookies: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var currentUrl by remember { mutableStateOf("https://www.instagram.com/accounts/login/") }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgRoot)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BgSurface)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Login Instagram", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                    Text(
+                        currentUrl,
+                        fontSize = 10.sp,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onDismiss, shape = RoundedCornerShape(8.dp)) {
+                        Text("Tutup", fontSize = 11.sp, color = TextMuted)
+                    }
+                    Button(
+                        onClick = {
+                            val cm = CookieManager.getInstance()
+                            cm.flush()
+                            val raw = cm.getCookie("https://www.instagram.com").orEmpty()
+                            if (raw.contains("sessionid=")) {
+                                onSaveCookies(convertToNetscapeCookies(raw, ".instagram.com"))
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "Selesaikan login Instagram dulu sampai masuk beranda",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentWhite, contentColor = BgRoot)
+                    ) {
+                        Text("Simpan Sesi", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.userAgentString = DEFAULT_MOBILE_UA
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        webViewClient = object : WebViewClient() {
+                            override fun onPageFinished(view: WebView?, url: String?) {
+                                if (!url.isNullOrBlank()) currentUrl = url
+                            }
+                        }
+                        loadUrl("https://www.instagram.com/accounts/login/")
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
         }
     }
 }
@@ -1399,6 +1699,131 @@ private fun LoopingVideoPreview(
     )
 }
 
+private const val DEFAULT_MOBILE_UA =
+    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+
+private fun convertToNetscapeCookies(rawCookieHeader: String, domain: String): String {
+    val expiry = (System.currentTimeMillis() / 1000L) + 60L * 60L * 24L * 180L
+    val sb = StringBuilder()
+    sb.append("# Netscape HTTP Cookie File\n")
+    rawCookieHeader.split(";").forEach { part ->
+        val trimmed = part.trim()
+        val idx = trimmed.indexOf('=')
+        if (idx > 0) {
+            val name = trimmed.substring(0, idx).trim()
+            val value = trimmed.substring(idx + 1).trim()
+            if (name.isNotEmpty() && value.isNotEmpty()) {
+                sb.append("$domain\tTRUE\t/\tTRUE\t$expiry\t$name\t$value\n")
+            }
+        }
+    }
+    return sb.toString()
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private suspend fun sniffInstagramVideoUrl(context: Context, targetUrl: String): String? {
+    return withTimeoutOrNull(14_000L) {
+        withContext(Dispatchers.Main) {
+            suspendCancellableCoroutine { cont ->
+                val done = AtomicBoolean(false)
+                val webView = WebView(context)
+
+                fun finish(foundUrl: String?) {
+                    if (done.compareAndSet(false, true)) {
+                        runCatching {
+                            webView.stopLoading()
+                            webView.destroy()
+                        }
+                        if (cont.isActive) cont.resume(foundUrl)
+                    }
+                }
+
+                webView.settings.javaScriptEnabled = true
+                webView.settings.domStorageEnabled = true
+                webView.settings.mediaPlaybackRequiresUserGesture = true
+                webView.settings.userAgentString = DEFAULT_MOBILE_UA
+
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): android.webkit.WebResourceResponse? {
+                        val reqUrl = request?.url?.toString().orEmpty()
+                        if (reqUrl.contains(".mp4", ignoreCase = true) &&
+                            (reqUrl.contains("cdninstagram", ignoreCase = true) || reqUrl.contains("fbcdn", ignoreCase = true))
+                        ) {
+                            view?.post { finish(reqUrl) }
+                        }
+                        return super.shouldInterceptRequest(view, request)
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        val js = """
+                            (function() {
+                              var v = document.querySelector('video');
+                              if (v && (v.currentSrc || v.src)) return v.currentSrc || v.src;
+                              var m = document.querySelector('meta[property="og:video"]');
+                              if (m && m.content) return m.content;
+                              return '';
+                            })();
+                        """.trimIndent()
+                        view?.evaluateJavascript(js) { res ->
+                            val cleaned = res?.trim()?.trim('"')
+                                ?.replace("\\u0026", "&")
+                                ?.replace("\\/", "/")
+                                .orEmpty()
+                            if (cleaned.startsWith("http") && cleaned.contains(".mp4", ignoreCase = true)) {
+                                finish(cleaned)
+                            }
+                        }
+                    }
+                }
+
+                cont.invokeOnCancellation {
+                    runCatching {
+                        webView.stopLoading()
+                        webView.destroy()
+                    }
+                }
+
+                webView.loadUrl(targetUrl)
+            }
+        }
+    }
+}
+
+private fun downloadDirectFile(
+    urlString: String,
+    headers: Map<String, String>,
+    dest: File,
+    onProgress: (Float) -> Unit
+) {
+    val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 15_000
+        readTimeout = 30_000
+        instanceFollowRedirects = true
+        headers.forEach { (k, v) -> setRequestProperty(k, v) }
+    }
+    conn.connect()
+    if (conn.responseCode !in 200..299) {
+        error("HTTP ${conn.responseCode}")
+    }
+    val total = conn.contentLengthLong
+    var readTotal = 0L
+    conn.inputStream.use { input ->
+        dest.outputStream().use { output ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                output.write(buf, 0, n)
+                readTotal += n
+                if (total > 0L) {
+                    onProgress((readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                }
+            }
+        }
+    }
+    conn.disconnect()
+}
+
 private fun parseHeaders(obj: JSONObject?): Map<String, String> {
     val map = mutableMapOf<String, String>()
     obj?.let { hObj ->
@@ -1421,6 +1846,7 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
     val thumbnail = root.optString("thumbnail").takeIf { it.isNotBlank() }
 
     val rootHeaders = parseHeaders(root.optJSONObject("http_headers"))
+    val rootCookies = root.optString("cookies").takeIf { it.isNotBlank() }
 
     var bestWidth = root.optInt("width", 0)
     var bestHeight = root.optInt("height", 0)
@@ -1432,8 +1858,11 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
     val audioExtsSet = linkedSetOf<String>()
 
     var bestPreviewUrl: String? = null
+    var bestPreviewShortSide = 0
     var bestPreviewHeight = 0
+    var bestPreviewScore = -1
     var bestPreviewHeaders: Map<String, String> = emptyMap()
+    var bestPreviewCookies: String? = null
 
     val formats = root.optJSONArray("formats")
     if (formats != null) {
@@ -1463,19 +1892,33 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
                 if (vcodec == "none") audioExtsSet.add(ext)
             }
 
-            // Pick best progressive stream (video + audio together) capped at <= 720p for preview
-            if (vcodec != "none" && acodec != "none" && url.startsWith("http") && height in 1..720) {
-                val isPreferredExt = ext == "MP4"
-                if (height > bestPreviewHeight || (height == bestPreviewHeight && isPreferredExt)) {
-                    bestPreviewHeight = height
-                    bestPreviewUrl = url
-                    bestPreviewHeaders = parseHeaders(f.optJSONObject("http_headers"))
+            // Pick best progressive stream (video + audio together) capped at shortest side <= 720
+            // so vertical TikTok/Shorts (720x1280) are properly included!
+            if (vcodec != "none" && acodec != "none" && url.startsWith("http")) {
+                val shortSide = when {
+                    width > 0 && height > 0 -> minOf(width, height)
+                    height > 0 -> height
+                    else -> 0
+                }
+                if (shortSide in 1..720) {
+                    val isAvc = vcodec.startsWith("avc", ignoreCase = true) || vcodec.contains("h264", ignoreCase = true)
+                    val isMp4 = ext == "MP4"
+                    val score = (if (isMp4) 2 else 0) + (if (isAvc) 2 else 0)
+                    if (shortSide > bestPreviewShortSide ||
+                        (shortSide == bestPreviewShortSide && score > bestPreviewScore)
+                    ) {
+                        bestPreviewShortSide = shortSide
+                        bestPreviewHeight = if (height > 0) height else shortSide
+                        bestPreviewScore = score
+                        bestPreviewUrl = url
+                        bestPreviewHeaders = parseHeaders(f.optJSONObject("http_headers"))
+                        bestPreviewCookies = f.optString("cookies").takeIf { it.isNotBlank() }
+                    }
                 }
             }
         }
     }
 
-    // Fallback to top-level URL if no progressive format matched
     if (bestPreviewUrl == null) {
         val topUrl = root.optString("url")
         if (topUrl.startsWith("http")) {
@@ -1483,17 +1926,19 @@ private fun parseMediaPreview(sourceUrl: String, jsonString: String): MediaPrevi
         }
     }
 
-    // Merge root headers + selected format headers (fixes TikTok CDN 403)
+    // Merge root headers + selected format headers + separate yt-dlp `cookies` field
     val mergedHeaders = LinkedHashMap<String, String>()
     mergedHeaders.putAll(rootHeaders)
     mergedHeaders.putAll(bestPreviewHeaders)
+    val cookieHeader = bestPreviewCookies ?: rootCookies
+    if (!cookieHeader.isNullOrBlank() && mergedHeaders.keys.none { it.equals("cookie", ignoreCase = true) }) {
+        mergedHeaders["Cookie"] = cookieHeader
+    }
 
-    // Ensure MP3 is always noted as conversion target via FFmpeg
     if (audioExtsSet.isEmpty()) {
         audioExtsSet.add("M4A")
     }
 
-    // Build dynamic resolution chips (supports 8K, 4K, 2K, 1080p, 720p, 480p, 360p)
     val tiers = listOf(
         4320 to "8K",
         2160 to "4K",
@@ -1566,7 +2011,7 @@ private fun formatCookiesStatus(file: File): String {
         val kb = (file.length() / 1024L).coerceAtLeast(1L)
         "Aktif · ${kb} KB tersimpan lokal"
     } else {
-        "Belum ada cookies (opsional, untuk Instagram)"
+        "Belum terhubung (opsional, untuk Instagram)"
     }
 }
 
