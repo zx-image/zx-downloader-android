@@ -1068,6 +1068,7 @@ private fun ZxDownloaderScreen(
         Spacer(modifier = Modifier.height(24.dp))
     }
 
+    val hasCookies = cookiesFile.exists() && cookiesFile.length() > 0L
     if (showSettings) {
         Dialog(onDismissRequest = { showSettings = false }) {
             Column(
